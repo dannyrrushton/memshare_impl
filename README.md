@@ -107,6 +107,10 @@ src/sim/                 memshare_sim: trace replay and policy comparison
   slab_cache.{h,cpp}     memcached-style partitioned slab cache, the baseline
   main.cpp               driver and report
 tests/tests.cpp          memshare_tests
+analysis/                figures from the simulator (section 16)
+  plot.py                draws them from a --timeline CSV
+  timeline.csv           the default run's timeline
+  figures/               hit rates, memory over time, misses removed (light and dark)
 ```
 
 ## 4. Core concepts
@@ -769,6 +773,8 @@ free headroom come out of that total.
 | `--segment KB` | 1024 | |
 | `--clean-segments N` | 40 | *n* |
 | `--shadow MB` | 10 | shadow queue size |
+| `--timeline FILE` | — | write each tenant's memory and cumulative hits over time as CSV, for `analysis/plot.py` |
+| `--timeline-interval S` | 60 | seconds of trace time between timeline rows |
 
 ### Trace format
 
@@ -810,6 +816,10 @@ The simulator prints:
 - each tenant's memory used and target at the end of the trace;
 - each tenant's shadow-queue hits and evictions (Memshare configurations only).
 
+With `--timeline FILE` it also writes a CSV with one row per tenant every 60 seconds of trace
+time: `policy,time_s,app,used_bytes,target_bytes,gets,hits` (GETs and hits are cumulative).
+Sampling doesn't change the results.
+
 ### Results
 
 Default run: 12M requests, about 3.5 simulated hours, `./build/memshare_sim`.
@@ -830,6 +840,50 @@ pooled           81.73%       28.89%          5.630           1774
 pooled0          81.98%       29.83%          5.294           1668
 idletax          81.28%       27.12%          5.903           1860
 ```
+
+### Figures
+
+`analysis/plot.py` draws these from the default run's timeline (`analysis/timeline.csv`):
+
+```bash
+./build/memshare_sim --timeline analysis/timeline.csv      # ~3.5 minutes
+pip install -r analysis/requirements.txt
+python3 analysis/plot.py analysis/timeline.csv               # writes analysis/figures/
+```
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="analysis/figures/hit_rates-dark.png">
+  <img alt="Dot plot of hit rate per tenant. memcached to Memshare pooled: steady 56.2% to 67.1%, overprov 99.0% both, bursty 60.9% to 74.4%, tiny 85.2% to 89.7%, fading 63.8% to 78.1%, all tenants 74.3% to 81.7%." src="analysis/figures/hit_rates-light.png">
+</picture>
+
+Every tenant does at least as well under Memshare as under memcached with the same memory, and
+the tenants that were short of memory gain the most.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="analysis/figures/memory-dark.png">
+  <img alt="Five small charts of memory held over 3.5 hours. memcached stays flat below each tenant's purchase. Under Memshare, steady grows to about 87 MB of its 48 MB, bursty jumps to about 70 MB during each hourly burst and falls back, fading holds about 50 MB until it goes quiet at 1 hour and then drops to about 27 MB, and overprov and tiny stay near memcached." src="analysis/figures/memory-light.png">
+</picture>
+
+Memory follows need. `bursty` borrows during each hourly burst and hands it back; `fading` gives
+memory up when it stops sending requests; `steady`, whose working set is bigger than what it
+bought, takes whatever is free. memcached's lines are flat and below the purchase: slabs are never
+reassigned, and partly filled chunks waste the rest.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="analysis/figures/misses-dark.png">
+  <img alt="Bar chart of the share of memcached's misses each policy removes: log allocator only 23.5%, pooled with 75% reserved 28.9%, pooled with nothing reserved 29.8%, idle tax 27.1%." src="analysis/figures/misses-light.png">
+</picture>
+
+The same numbers as a table (hit rate):
+
+| tenant | memcached | static | pooled | pooled0 | idletax |
+|---|---:|---:|---:|---:|---:|
+| steady | 56.24% | 65.78% | 67.06% | 70.77% | 68.28% |
+| overprov | 99.02% | 99.02% | 99.02% | 96.63% | 99.02% |
+| bursty | 60.85% | 68.94% | 74.36% | 75.58% | 69.83% |
+| tiny | 85.19% | 90.13% | 89.68% | 86.83% | 89.94% |
+| fading | 63.76% | 76.75% | 78.15% | 79.73% | 77.43% |
+| **all tenants** | **74.31%** | **80.35%** | **81.73%** | **81.98%** | **81.28%** |
 
 Reading the results:
 

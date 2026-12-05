@@ -9,7 +9,9 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "memshare/cache.h"
@@ -34,6 +36,8 @@ struct Options {
     uint32_t cleanSegments = 40;
     double shadowMB = 10;
     std::string dumpPath;
+    std::string timelinePath;
+    double timelineInterval = 60;
 };
 
 struct Result {
@@ -44,6 +48,39 @@ struct Result {
     double traceSeconds = 0, wallSeconds = 0;
     uint64_t relocatedBytes = 0;
     uint64_t cleanerPasses = 0;
+};
+
+// --timeline FILE: every `interval` seconds of trace time, one CSV row per application with its
+// memory used and target and its cumulative GETs and hits. analysis/plot.py draws the figures
+// from it.
+class Timeline {
+public:
+    Timeline(const std::string& path, double interval) : interval_(interval) {
+        f_ = std::fopen(path.c_str(), "w");
+        if (!f_) throw std::runtime_error("cannot write " + path);
+        std::fprintf(f_, "policy,time_s,app,used_bytes,target_bytes,gets,hits\n");
+    }
+    ~Timeline() { if (f_) std::fclose(f_); }
+    Timeline(const Timeline&) = delete;
+    Timeline& operator=(const Timeline&) = delete;
+
+    double interval() const { return interval_; }
+
+    // memory(a) returns {used, target} bytes for application a.
+    template <class Memory>
+    void write(const std::string& policy, double t, const std::vector<std::string>& names,
+               const std::vector<uint64_t>& gets, const std::vector<uint64_t>& hits, Memory memory) {
+        for (size_t a = 0; a < names.size(); a++) {
+            auto [used, target] = memory(a);
+            std::fprintf(f_, "%s,%.0f,%s,%lld,%lld,%llu,%llu\n", policy.c_str(), t, names[a].c_str(),
+                         static_cast<long long>(used), static_cast<long long>(target),
+                         static_cast<unsigned long long>(gets[a]), static_cast<unsigned long long>(hits[a]));
+        }
+    }
+
+private:
+    FILE* f_ = nullptr;
+    double interval_;
 };
 
 std::vector<std::string> splitList(const std::string& s, char sep) {
@@ -69,12 +106,15 @@ void usage() {
         "  --idle-seconds S        idletax: idle time (default 900)\n"
         "  --segment KB            segment size (default 1024)\n"
         "  --clean-segments N      n, segments per cleaning pass (default 40)\n"
-        "  --shadow MB             shadow queue size in item bytes (default 10)\n";
+        "  --shadow MB             shadow queue size in item bytes (default 10)\n"
+        "  --timeline FILE         write each app's memory and hits over time as CSV\n"
+        "  --timeline-interval S   seconds of trace time between timeline rows (default 60)\n";
 }
 
 using TraceFactory = std::function<std::unique_ptr<TraceSource>()>;
 
-Result runMemcached(const TraceFactory& make, const std::vector<double>& memMB) {
+Result runMemcached(const TraceFactory& make, const std::vector<std::string>& names,
+                    const std::vector<double>& memMB, Timeline* timeline) {
     Result r;
     r.policy = "memcached";
     std::vector<uint64_t> bytes;
@@ -84,9 +124,18 @@ Result runMemcached(const TraceFactory& make, const std::vector<double>& memMB) 
     r.hits.assign(memMB.size(), 0);
     auto trace = make();
     Request q;
+    auto memory = [&](size_t a) {
+        return std::pair<int64_t, int64_t>(static_cast<int64_t>(cache.usedBytes(static_cast<uint32_t>(a))),
+                                           static_cast<int64_t>(bytes[a]));
+    };
+    double nextSample = 0;
     auto start = std::chrono::steady_clock::now();
     while (trace->next(&q)) {
         r.traceSeconds = q.time;
+        while (timeline && q.time >= nextSample) {
+            timeline->write(r.policy, nextSample, names, r.gets, r.hits, memory);
+            nextSample += timeline->interval();
+        }
         switch (q.op) {
             case Request::Op::Get:
                 r.gets[q.app]++;
@@ -98,6 +147,7 @@ Result runMemcached(const TraceFactory& make, const std::vector<double>& memMB) 
         }
     }
     r.wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    if (timeline) timeline->write(r.policy, r.traceSeconds, names, r.gets, r.hits, memory);
     for (size_t a = 0; a < memMB.size(); a++) {
         r.finalBytes.push_back(static_cast<int64_t>(cache.usedBytes(static_cast<uint32_t>(a))));
         r.targetBytes.push_back(static_cast<int64_t>(bytes[a]));
@@ -107,7 +157,7 @@ Result runMemcached(const TraceFactory& make, const std::vector<double>& memMB) 
 
 Result runMemshare(const std::string& policy, const TraceFactory& make,
                    const std::vector<std::string>& names, const std::vector<double>& memMB,
-                   const Options& o) {
+                   const Options& o, Timeline* timeline) {
     using namespace memshare;
     double simNow = 0;
     Config cfg;
@@ -148,9 +198,18 @@ Result runMemshare(const std::string& policy, const TraceFactory& make,
     auto trace = make();
     Request q;
     double nextIdleScan = 60;
+    auto memory = [&](size_t a) {
+        auto st = cache.stats();
+        return std::pair<int64_t, int64_t>(st.apps[a].actualBytes, st.apps[a].targetBytes);
+    };
+    double nextSample = 0;
     auto start = std::chrono::steady_clock::now();
     while (trace->next(&q)) {
         simNow = q.time;
+        while (timeline && q.time >= nextSample) {
+            timeline->write(r.policy, nextSample, names, r.gets, r.hits, memory);
+            nextSample += timeline->interval();
+        }
         if (cfg.policy == SharingPolicy::IdleTax && simNow >= nextIdleScan) {
             cache.updateIdleTax();
             nextIdleScan = simNow + 60;
@@ -167,6 +226,7 @@ Result runMemshare(const std::string& policy, const TraceFactory& make,
     }
     r.wallSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     r.traceSeconds = simNow;
+    if (timeline) timeline->write(r.policy, simNow, names, r.gets, r.hits, memory);
     auto s = cache.stats();
     for (const auto& a : s.apps) {
         r.finalBytes.push_back(a.actualBytes);
@@ -263,6 +323,8 @@ int main(int argc, char** argv) {
             else if (a == "--segment") o.segmentKB = static_cast<uint32_t>(std::stoul(next()));
             else if (a == "--clean-segments") o.cleanSegments = static_cast<uint32_t>(std::stoul(next()));
             else if (a == "--shadow") o.shadowMB = std::stod(next());
+            else if (a == "--timeline") o.timelinePath = next();
+            else if (a == "--timeline-interval") o.timelineInterval = std::stod(next());
             else if (a == "-h" || a == "--help") { usage(); return 0; }
             else throw std::invalid_argument("unknown option: " + a);
         }
@@ -312,11 +374,16 @@ int main(int argc, char** argv) {
         std::printf("%zu apps, %.0f MB total, %s\n", names.size(),
                     [&] { double t = 0; for (double m : memMB) t += m; return t; }(),
                     o.tracePath.empty() ? "synthetic trace" : o.tracePath.c_str());
+        std::unique_ptr<Timeline> timeline;
+        if (!o.timelinePath.empty()) {
+            if (!(o.timelineInterval > 0)) throw std::invalid_argument("--timeline-interval must be > 0");
+            timeline = std::make_unique<Timeline>(o.timelinePath, o.timelineInterval);
+        }
         std::vector<Result> results;
         for (const auto& p : o.policies) {
             std::fprintf(stderr, "running %s...\n", p.c_str());
-            if (p == "memcached") results.push_back(runMemcached(make, memMB));
-            else results.push_back(runMemshare(p, make, names, memMB, o));
+            if (p == "memcached") results.push_back(runMemcached(make, names, memMB, timeline.get()));
+            else results.push_back(runMemshare(p, make, names, memMB, o, timeline.get()));
         }
         printResults(results, names, memMB);
     } catch (const std::exception& e) {
